@@ -153,6 +153,9 @@ impl RnAppWindow {
             let action = gio::SimpleAction::new(&format!("set-color-{}", i + 1), None);
             self.add_action(&action);
             action.connect_activate(clone!(move |_, _| {
+                // Activating it again applies its color again,
+                // which is not the current one anymore when it was changed in another way.
+                setter.set_active(false);
                 setter.set_active(true);
             }));
         }

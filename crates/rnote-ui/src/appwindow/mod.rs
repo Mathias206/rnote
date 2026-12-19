@@ -269,6 +269,7 @@ impl RnAppWindow {
         self.setup_icon_theme();
         self.setup_actions();
         self.setup_action_accels();
+        self.setup_color_number_keys();
 
         if !self.app().settings_schema_found() {
             // Display an error toast if settings schema could not be found
@@ -295,6 +296,66 @@ impl RnAppWindow {
         // Anything that needs to be done right before showing the appwindow
 
         self.refresh_ui();
+    }
+
+    /// Make the number keys 1 to 9 select the colors of the color picker, in their order.
+    ///
+    /// They are no accelerators of the actions, because the keys must keep entering numbers where text is entered:
+    /// in the typewriter and in the entries of the app.
+    fn setup_color_number_keys(&self) {
+        let controller = gtk4::EventControllerKey::builder()
+            .name("color_number_keys_controller")
+            .propagation_phase(gtk4::PropagationPhase::Capture)
+            .build();
+
+        controller.connect_key_pressed(clone!(
+            #[weak(rename_to=appwindow)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, modifiers| {
+                let Some(number) = key
+                    .to_unicode()
+                    .and_then(|c| c.to_digit(10))
+                    .filter(|n| (1..=9).contains(n))
+                else {
+                    return glib::Propagation::Proceed;
+                };
+                if !(modifiers & gtk4::accelerator_get_default_mod_mask()).is_empty()
+                    || appwindow.expects_text_input()
+                {
+                    return glib::Propagation::Proceed;
+                }
+
+                gio::prelude::ActionGroupExt::activate_action(
+                    &appwindow,
+                    &format!("set-color-{number}"),
+                    None,
+                );
+                glib::Propagation::Stop
+            }
+        ));
+        self.add_controller(controller);
+    }
+
+    /// Whether pressed keys are expected to enter text, instead of being available as shortcuts.
+    fn expects_text_input(&self) -> bool {
+        // A dialog is in front of the canvas and the color picker
+        if adw::prelude::AdwApplicationWindowExt::visible_dialog(self).is_some() {
+            return true;
+        }
+        // An entry has the keyboard focus
+        if gtk4::prelude::GtkWindowExt::focus(self).is_some_and(|focus| {
+            focus.is::<gtk4::Text>()
+                || focus.is::<gtk4::TextView>()
+                || focus.dynamic_cast_ref::<gtk4::Editable>().is_some()
+        }) {
+            return true;
+        }
+        // The typewriter writes text on the canvas
+        self.active_tab_canvas().is_some_and(|canvas| {
+            canvas.engine_ref().current_pen_style_w_override() == PenStyle::Typewriter
+        })
     }
 
     fn setup_icon_theme(&self) {
