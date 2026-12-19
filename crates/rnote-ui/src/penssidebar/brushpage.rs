@@ -44,6 +44,8 @@ mod imp {
         #[template_child]
         pub(crate) shaperecognition_delay_row: TemplateChild<adw::SpinRow>,
         #[template_child]
+        pub(crate) shaperecognition_polylines_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub(crate) solidstyle_pressure_curves_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub(crate) texturedstyle_density_row: TemplateChild<adw::SpinRow>,
@@ -393,8 +395,26 @@ impl RnBrushPage {
                     .imp()
                     .shaperecognition_delay_row
                     .set_sensitive(row.is_active());
+                brushpage
+                    .imp()
+                    .shaperecognition_polylines_row
+                    .set_sensitive(row.is_active());
             }
         ));
+
+        imp.shaperecognition_polylines_row
+            .connect_active_notify(clone!(
+                #[weak]
+                appwindow,
+                move |row| {
+                    appwindow
+                        .engine_config()
+                        .write()
+                        .pens_config
+                        .brush_config
+                        .shape_recognition_polylines = row.is_active();
+                }
+            ));
 
         imp.shaperecognition_delay_row.get().set_range(
             BrushConfig::SHAPE_RECOGNITION_DELAY_MIN.as_secs_f64(),
@@ -504,6 +524,10 @@ impl RnBrushPage {
             .set_sensitive(brush_config.shape_recognition_enabled);
         imp.shaperecognition_delay_row
             .set_value(brush_config.shape_recognition_delay.as_secs_f64());
+        imp.shaperecognition_polylines_row
+            .set_active(brush_config.shape_recognition_polylines);
+        imp.shaperecognition_polylines_row
+            .set_sensitive(brush_config.shape_recognition_enabled);
 
         match brush_config.style {
             BrushStyle::Marker => {

@@ -22,6 +22,7 @@ rnote_compose_sources = files(
     'penpath/mod.rs',
     'penpath/segment.rs',
     'shaperecognition/mod.rs',
+    'shaperecognition/tests.rs',
     'shapes/arrow.rs',
     'shapes/cubbez.rs',
     'shapes/ellipse.rs',

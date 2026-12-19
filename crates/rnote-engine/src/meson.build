@@ -45,6 +45,7 @@ rnote_engine_sources = files(
     'pens/selector/mod.rs',
     'pens/selector/penevents.rs',
     'pens/shapeadjust.rs',
+    'pens/shaperecognition_tests.rs',
     'pens/shaper.rs',
     'pens/shortcuts.rs',
     'pens/tools/laser.rs',

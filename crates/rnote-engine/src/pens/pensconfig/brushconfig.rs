@@ -119,6 +119,11 @@ pub struct BrushConfig {
     /// to trigger recognizing it as a shape.
     #[serde(rename = "shape_recognition_delay")]
     pub shape_recognition_delay: Duration,
+    /// Whether open strokes made of a few straight segments are recognized as polylines.
+    ///
+    /// Off by default, because many handwritten letters and digits are such strokes.
+    #[serde(rename = "shape_recognition_polylines")]
+    pub shape_recognition_polylines: bool,
 }
 
 impl Default for BrushConfig {
@@ -131,6 +136,7 @@ impl Default for BrushConfig {
             textured_options: TexturedOptions::default(),
             shape_recognition_enabled: true,
             shape_recognition_delay: Self::SHAPE_RECOGNITION_DELAY_DEFAULT,
+            shape_recognition_polylines: false,
         }
     }
 }
@@ -140,7 +146,7 @@ impl BrushConfig {
     pub const STROKE_WIDTH_MAX: f64 = 500.0;
     pub const SHAPE_RECOGNITION_DELAY_MIN: Duration = Duration::from_millis(100);
     pub const SHAPE_RECOGNITION_DELAY_MAX: Duration = Duration::from_millis(2000);
-    pub const SHAPE_RECOGNITION_DELAY_DEFAULT: Duration = Duration::from_millis(400);
+    pub const SHAPE_RECOGNITION_DELAY_DEFAULT: Duration = Duration::from_millis(500);
 
     pub(crate) fn layer_for_current_options(&self) -> StrokeLayer {
         match &self.style {
@@ -175,32 +181,35 @@ impl BrushConfig {
         }
     }
 
-    /// The style that recognized shapes are drawn with.
+    /// The style that a shape is drawn with which was recognized from a stroke drawn with the given mean pressure.
     ///
     /// Always a smooth style, because shapes can't be composed with a textured style.
-    pub(crate) fn style_for_recognized_shape(&self) -> Style {
-        match &self.style {
+    /// The shape is as wide as the stroke was on average and, like the stroke, has no fill.
+    pub(crate) fn style_for_recognized_shape(&self, mean_pressure: f64) -> Style {
+        let (mut options, pressure_curve) = match &self.style {
             BrushStyle::Marker => {
-                let MarkerOptions(mut options) = self.marker_options.clone();
-                options.update_line_cap(LineCap::Rounded);
-
-                Style::Smooth(options)
+                let MarkerOptions(options) = self.marker_options.clone();
+                let pressure_curve = options.pressure_curve;
+                (options, pressure_curve)
             }
             BrushStyle::Solid => {
-                let SolidOptions(mut options) = self.solid_options.clone();
-                options.update_line_cap(LineCap::Rounded);
-
-                Style::Smooth(options)
+                let SolidOptions(options) = self.solid_options.clone();
+                let pressure_curve = options.pressure_curve;
+                (options, pressure_curve)
             }
             BrushStyle::Textured => {
                 let mut options = SmoothOptions::default();
                 options.stroke_width = self.textured_options.stroke_width;
                 options.stroke_color = self.textured_options.stroke_color;
-                options.pressure_curve = PressureCurve::Const;
-                options.update_line_cap(LineCap::Rounded);
-
-                Style::Smooth(options)
+                (options, self.textured_options.pressure_curve)
             }
-        }
+        };
+        options.stroke_width =
+            pressure_curve.apply(options.stroke_width, mean_pressure.clamp(0.0, 1.0));
+        options.pressure_curve = PressureCurve::Const;
+        options.fill_color = None;
+        options.update_line_cap(LineCap::Rounded);
+
+        Style::Smooth(options)
     }
 }

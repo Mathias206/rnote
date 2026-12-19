@@ -4021,6 +4021,7 @@ dependencies = [
  "rough_piet",
  "roughr",
  "serde",
+ "serde_json",
  "svg",
  "tracing",
 ]

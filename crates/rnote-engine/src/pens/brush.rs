@@ -21,7 +21,7 @@ use rnote_compose::builders::{
 };
 use rnote_compose::eventresult::{EventPropagation, EventResult};
 use rnote_compose::penevent::{PenEvent, PenProgress};
-use rnote_compose::penpath::{Element, Segment};
+use rnote_compose::penpath::{Element, PenPath, Segment};
 use rnote_compose::shaperecognition;
 use rnote_compose::shapes::Shape;
 use std::time::{Duration, Instant};
@@ -42,6 +42,8 @@ enum BrushState {
         adjust: ShapeAdjust,
         /// Whether the pen moved and actually adjusted the shape.
         adjusted: bool,
+        /// When the rendering of the shape was last regenerated.
+        rendered: Instant,
     },
 }
 
@@ -52,6 +54,8 @@ pub struct Brush {
     hold_anchor: Vector2,
     /// The time the pen came to rest at the current hold anchor.
     hold_begin: Instant,
+    /// The latest position of the pen, while drawing.
+    pen_pos: Vector2,
     /// Task that fires when the pen was held still long enough to trigger shape recognition.
     hold_task_handle: Option<OneOffTaskHandle>,
 }
@@ -62,6 +66,7 @@ impl Default for Brush {
             state: BrushState::Idle,
             hold_anchor: Vector2::ZERO,
             hold_begin: Instant::now(),
+            pen_pos: Vector2::ZERO,
             hold_task_handle: None,
         }
     }
@@ -149,6 +154,7 @@ impl PenBehaviour for Brush {
 
                     self.hold_anchor = element.pos;
                     self.hold_begin = now;
+                    self.pen_pos = element.pos;
                     if engine_view
                         .config
                         .pens_config
@@ -236,6 +242,9 @@ impl PenBehaviour for Brush {
                 },
                 pen_event,
             ) => {
+                if let PenEvent::Down { element, .. } = &pen_event {
+                    self.pen_pos = element.pos;
+                }
                 // Track whether the pen is being held still,
                 // which after a timeout triggers recognizing the drawn stroke as a shape.
                 if engine_view
@@ -376,12 +385,20 @@ impl PenBehaviour for Brush {
                     stroke_key,
                     adjust,
                     adjusted,
+                    rendered,
                 },
                 PenEvent::Down { element, .. },
             ) => {
-                *adjusted = true;
-                let shape = adjust.adjusted(element.pos);
-                widget_flags |= update_shape_stroke(*stroke_key, shape, engine_view);
+                if !adjust.in_dead_zone(element.pos) || *adjusted {
+                    *adjusted = true;
+                    // The pen reports its position more often than the shape needs to be rendered.
+                    let render = rendered.elapsed() >= Self::ADJUST_RENDER_INTERVAL;
+                    let shape = adjust.adjusted(element.pos);
+                    widget_flags |= update_shape_stroke(*stroke_key, shape, render, engine_view);
+                    if render {
+                        *rendered = Instant::now();
+                    }
+                }
 
                 EventResult {
                     handled: true,
@@ -394,13 +411,17 @@ impl PenBehaviour for Brush {
                     stroke_key,
                     adjust,
                     adjusted,
+                    ..
                 },
                 PenEvent::Up { element, .. },
             ) => {
                 if *adjusted {
                     let shape = adjust.adjusted(element.pos);
-                    widget_flags |= update_shape_stroke(*stroke_key, shape, engine_view);
-                    widget_flags |= engine_view.store.record(Instant::now());
+                    widget_flags |= update_shape_stroke(*stroke_key, shape, true, engine_view);
+                    // Adjusting is part of placing the shape, not a step of its own to undo.
+                    widget_flags |= engine_view
+                        .store
+                        .update_latest_history_entry(Instant::now());
                 }
                 self.state = BrushState::Idle;
 
@@ -410,7 +431,26 @@ impl PenBehaviour for Brush {
                     progress: PenProgress::Finished,
                 }
             }
-            (BrushState::AdjustingShape { .. }, PenEvent::Cancel) => {
+            (
+                BrushState::AdjustingShape {
+                    stroke_key,
+                    adjusted,
+                    ..
+                },
+                PenEvent::Cancel,
+            ) => {
+                if *adjusted {
+                    // Keep the shape as it is, in the document and in its history.
+                    if let Some(Stroke::ShapeStroke(shapestroke)) =
+                        engine_view.store.get_stroke_ref(*stroke_key)
+                    {
+                        let shape = shapestroke.shape.clone();
+                        widget_flags |= update_shape_stroke(*stroke_key, shape, true, engine_view);
+                    }
+                    widget_flags |= engine_view
+                        .store
+                        .update_latest_history_entry(Instant::now());
+                }
                 self.state = BrushState::Idle;
 
                 EventResult {
@@ -482,6 +522,11 @@ impl DrawableOnDoc for Brush {
 
 impl Brush {
     const INPUT_OVERSHOOT: f64 = 30.0;
+    /// The distance (in surface coordinates) the pen has to move after a shape was recognized
+    /// before it starts adjusting the shape.
+    const ADJUST_DEAD_ZONE_SURFACE: f64 = 12.0;
+    /// The shortest time between regenerating the rendering of a shape that is being adjusted.
+    const ADJUST_RENDER_INTERVAL: Duration = Duration::from_millis(12);
 
     /// Attempt to recognize the currently drawn stroke as a shape and replace it,
     /// triggered when the pen was held still at the end of a drawn stroke.
@@ -516,16 +561,51 @@ impl Brush {
             return widget_flags;
         }
 
+        let zoom = engine_view.camera.total_zoom();
+        let polylines = engine_view
+            .config
+            .pens_config
+            .brush_config
+            .shape_recognition_polylines;
+        let mut mean_pressure = Element::PRESSURE_DEFAULT;
         let recognized_shape = if let Some(Stroke::BrushStroke(brushstroke)) =
             engine_view.store.get_stroke_ref(current_stroke_key)
         {
-            shaperecognition::recognize_shape(&brushstroke.path, engine_view.camera.total_zoom())
+            let pressures = std::iter::once(brushstroke.path.start.pressure)
+                .chain(brushstroke.path.segments.iter().map(|s| s.end().pressure));
+            let (sum, count) = pressures.fold((0.0, 0), |(sum, count), p| (sum + p, count + 1));
+            mean_pressure = sum / f64::from(count);
+
+            // The path builder lags behind the pen, so the stroke does not reach its position yet.
+            let mut path = brushstroke.path.clone();
+            path.segments.push(Segment::LineTo {
+                end: Element::new(self.pen_pos, Element::PRESSURE_DEFAULT),
+            });
+
+            let shape = shaperecognition::recognize_shape(&path, zoom, polylines);
+            dump_recognition(&path, zoom, polylines, &shape);
+            shape
         } else {
             None
         };
         let Some(shape) = recognized_shape else {
             return widget_flags;
         };
+
+        // Record the stroke as it was drawn first, so that undoing the recognition brings it back.
+        if let Some(Stroke::BrushStroke(brushstroke)) =
+            engine_view.store.get_stroke_mut(current_stroke_key)
+        {
+            brushstroke.style = engine_view
+                .config
+                .pens_config
+                .brush_config
+                .style_for_current_options();
+        }
+        engine_view
+            .store
+            .update_geometry_for_stroke(current_stroke_key);
+        widget_flags |= engine_view.store.record(Instant::now());
 
         // Replace the drawn stroke with the recognized shape
         engine_view.store.remove_stroke(current_stroke_key);
@@ -536,7 +616,7 @@ impl Brush {
                     .config
                     .pens_config
                     .brush_config
-                    .style_for_recognized_shape(),
+                    .style_for_recognized_shape(mean_pressure),
             )),
             Some(
                 engine_view
@@ -549,8 +629,8 @@ impl Brush {
         engine_view
             .store
             .update_geometry_for_stroke(shape_stroke_key);
-        engine_view.store.regenerate_rendering_for_stroke_threaded(
-            engine_view.tasks_tx.clone(),
+        // Not in a task, so that the shape is there in the same frame the drawn stroke is gone.
+        engine_view.store.regenerate_rendering_for_stroke(
             shape_stroke_key,
             engine_view.camera.viewport(),
             engine_view.camera.image_scale(),
@@ -565,8 +645,9 @@ impl Brush {
         // The pen keeps adjusting the recognized shape until it is lifted
         self.state = BrushState::AdjustingShape {
             stroke_key: shape_stroke_key,
-            adjust: ShapeAdjust::new(shape, self.hold_anchor),
+            adjust: ShapeAdjust::new(shape, self.pen_pos, Self::ADJUST_DEAD_ZONE_SURFACE / zoom),
             adjusted: false,
+            rendered: Instant::now(),
         };
         self.hold_task_handle = None;
 
@@ -590,9 +671,13 @@ impl Brush {
 }
 
 /// Replace the shape of the shape stroke with the given key and update the document for it.
+///
+/// The rendering of the stroke is only regenerated with `render`. It is not regenerated in a task:
+/// the results of tasks that were started for earlier shapes would replace the one for the latest shape.
 fn update_shape_stroke(
     stroke_key: StrokeKey,
     shape: Shape,
+    render: bool,
     engine_view: &mut EngineViewMut,
 ) -> WidgetFlags {
     let mut widget_flags = WidgetFlags::default();
@@ -604,17 +689,20 @@ fn update_shape_stroke(
     }
 
     engine_view.store.update_geometry_for_stroke(stroke_key);
-    engine_view.store.regenerate_rendering_for_stroke_threaded(
-        engine_view.tasks_tx.clone(),
-        stroke_key,
-        engine_view.camera.viewport(),
-        engine_view.camera.image_scale(),
-    );
+    if render {
+        // Discards the result of a task that might still be rendering the stroke.
+        engine_view.store.set_rendering_dirty(stroke_key);
+        engine_view.store.regenerate_rendering_for_stroke(
+            stroke_key,
+            engine_view.camera.viewport(),
+            engine_view.camera.image_scale(),
+        );
+        widget_flags.redraw = true;
+    }
     widget_flags |= engine_view
         .document
         .resize_autoexpand(engine_view.store, engine_view.camera);
     widget_flags.store_modified = true;
-    widget_flags.redraw = true;
 
     widget_flags
 }
@@ -630,6 +718,33 @@ fn play_marker_sound(engine_view: &mut EngineViewMut) {
 fn trigger_brush_sound(engine_view: &mut EngineViewMut) {
     if let Some(audioplayer) = engine_view.audioplayer.as_mut() {
         audioplayer.trigger_random_brush_sound();
+    }
+}
+
+/// The environment variable naming a directory that strokes are saved into when a recognition is attempted.
+const DUMP_DIR_ENV: &str = "RNOTE_SHAPE_RECOGNITION_DUMP_DIR";
+
+/// Save the stroke a recognition was attempted on and its outcome as a file, when [DUMP_DIR_ENV] is set.
+///
+/// Strokes drawn by a real hand are what the tolerances of the recognition need to be tuned against.
+/// The saved files are replayed by the `replay_recorded_strokes` test of the recognition.
+fn dump_recognition(path: &PenPath, zoom: f64, polylines: bool, shape: &Option<Shape>) {
+    let Some(dir) = std::env::var_os(DUMP_DIR_ENV) else {
+        return;
+    };
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let file = std::path::PathBuf::from(dir).join(format!("stroke-{millis}.json"));
+    let dump = serde_json::json!({
+        "zoom": zoom,
+        "polylines": polylines,
+        "recognized": shape,
+        "path": path,
+    });
+
+    if let Err(e) = std::fs::write(&file, dump.to_string()) {
+        tracing::warn!("Saving the stroke for shape recognition to {file:?} failed, Err: {e:?}");
     }
 }
 

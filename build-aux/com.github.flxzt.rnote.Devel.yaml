@@ -41,3 +41,11 @@ modules:
       sources:
           - type: dir
             path: ../
+            # build artifacts of builds outside of flatpak-builder
+            skip:
+                - target
+                - target-flatpak
+                - .flatpak-cargo
+                - _flatpak_app
+                - _flatpak_repo
+                - _mesonbuild

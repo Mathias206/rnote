@@ -169,6 +169,12 @@ Results in the best looking handwriting.</property>
                   <property name="climb-rate">0.05</property>
                 </object>
               </child>
+              <child>
+                <object class="AdwSwitchRow" id="shaperecognition_polylines_row">
+                  <property name="title" translatable="yes">Recognize Open Polylines</property>
+                  <property name="subtitle" translatable="yes">Also straighten open strokes with two or three straight segments</property>
+                </object>
+              </child>
             </object>
           </child>
           <child>

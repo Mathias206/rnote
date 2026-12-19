@@ -34,3 +34,6 @@ tracing = { workspace = true }
 
 [features]
 clap-derive = ["dep:clap"]
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -8,6 +8,8 @@ pub mod pensconfig;
 pub mod selector;
 pub(crate) mod shapeadjust;
 pub mod shaper;
+#[cfg(test)]
+mod shaperecognition_tests;
 pub mod shortcuts;
 pub mod tools;
 pub mod typewriter;
